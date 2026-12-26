@@ -48,7 +48,7 @@ Connect via: `ws://localhost:3000`
 Pulls quiz from Postgres, generates a 5-digit PIN, and caches in Redis.
 ```json
 {
-  "action": "create_room",
+  "action": "CREATE_ROOM",
   "quizId": "<uuid>"
 }
 ```
@@ -57,7 +57,7 @@ Pulls quiz from Postgres, generates a 5-digit PIN, and caches in Redis.
 Broadcasts Question 1 and starts the server-side countdown.
 ```json
 {
-  "action": "start_game",
+  "action": "START_GAME",
   "pin": "12345"
 }
 ```
@@ -66,7 +66,7 @@ Broadcasts Question 1 and starts the server-side countdown.
 Pulls the next question from Redis cache and restarts the timer.
 ```json
 {
-  "action": "next_question",
+  "action": "NEXT_QUESTION",
   "pin": "12345",
   "questionNumber": 2
 }
@@ -76,7 +76,7 @@ Pulls the next question from Redis cache and restarts the timer.
 Forces a leaderboard broadcast (often used manually if the auto-timer isn't relied upon).
 ```json
 {
-  "action": "show_leaderboard",
+  "action": "SHOW_LEADERBOARD",
   "pin": "12345"
 }
 ```
@@ -85,7 +85,7 @@ Forces a leaderboard broadcast (often used manually if the auto-timer isn't reli
 Triggers the bulk insert to Postgres, nukes the Redis room, and disconnects all clients.
 ```json
 {
-  "action": "end_game",
+  "action": "END_GAME",
   "pin": "12345"
 }
 ```
@@ -98,21 +98,20 @@ Triggers the bulk insert to Postgres, nukes the Redis room, and disconnects all 
 Registers the player in the Redis set and adds their socket to the broadcast pool.
 ```json
 {
-  "action": "join_room",
+  "action": "JOIN_ROOM",
   "pin": "12345",
   "playerName": "Vinayak"
 }
 ```
 
 **2. Submit Answer**
-Validates against the server timer, calculates speed bonus, and updates the Redis ZSET.
+Counts one answer per player per question. The server checks the deadline, times the speed bonus itself, and updates the Redis ZSET. `answerId` is the `id` of an option from the `question_active` event.
 ```json
 {
-  "action": "submit_answer",
+  "action": "SUBMIT_ANSWER",
   "pin": "12345",
   "playerName": "Vinayak",
   "answerId": 3,
-  "timeTaken": 4.2,
   "questionNumber": 1
 }
 ```
@@ -121,9 +120,21 @@ Validates against the server timer, calculates speed bonus, and updates the Redi
 Seamlessly drops a disconnected player back into the live match, providing them with the exact remaining time on the active question.
 ```json
 {
-  "action": "reconnect",
+  "action": "RECONNECT",
   "pin": "12345",
   "playerName": "Vinayak"
+}
+```
+
+**Question event**
+Sent to everyone when a question starts. It never includes which option is correct.
+```json
+{
+  "event": "question_active",
+  "questionNumber": 1,
+  "questionText": "...",
+  "timeLimit": 30,
+  "options": [{ "id": 0, "text": "..." }]
 }
 ```
 
@@ -140,6 +151,14 @@ Seamlessly drops a disconnected player back into the live match, providing them 
 ```bash
     bun run dev
  ```
+
+---
+
+## 🧪 Tests
+
+```bash
+bun test   # no database or Redis needed
+```
 
 ---
 

@@ -1,5 +1,5 @@
 import { redis } from "../config/redis";
-import { db, questions, eq } from "@zelos/db";
+import { db, questions, eq, asc } from "@zelos/db";
 
 export class RoomManager {
     // Random 5 digit pin
@@ -20,7 +20,8 @@ export class RoomManager {
 
         const quizQuestions = await db.select()
             .from(questions)
-            .where(eq(questions.quizId, quizId));
+            .where(eq(questions.quizId, quizId))
+            .orderBy(asc(questions.sortOrder));
 
         if (quizQuestions.length === 0) {
             throw new Error("Cannot start a room with an empty quiz.");
@@ -35,7 +36,7 @@ export class RoomManager {
         const questionsJson = await redis.get(`room:${pin}:questions`);
         if (!questionsJson) return null;
 
-        const parsedQuestions = JSON.parse(questionsJson);
+        const parsedQuestions: (typeof questions.$inferSelect)[] = JSON.parse(questionsJson);
         return parsedQuestions[questionIndex] || null;
     }
 
@@ -52,8 +53,8 @@ export class RoomManager {
         // Adding player to the room's unique player set
         await redis.sadd(playersKey, playerName);
 
-        // Initiaizing thier score to zero on the leaderboard sorted set
-        await redis.zadd(leaderboardKey, 0, playerName);
+        // Start new players on zero. NX keeps the score of anyone who joins again.
+        await redis.zadd(leaderboardKey, "NX", 0, playerName);
 
         return true;
     }

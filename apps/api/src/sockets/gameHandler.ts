@@ -10,7 +10,6 @@ const EventSchema = z.object({
     playerName: z.string().optional(),
     quizId: z.string().optional(),
     answerId: z.number().optional(),
-    timeTaken: z.number().optional(),
     questionNumber: z.number().optional(),
 }).passthrough();
 
@@ -20,15 +19,40 @@ const playerConnections = new Map<string, Set<WebSocket>>();
 const roomTimers = new Map<string, NodeJS.Timeout>();
 const roomState = new Map<string, {
     isAcceptingAnswers: boolean;
-    currentQuestionNumber: number;
+    currentQuestionNumber: number; // 1-based
+    startedAt: number;
     expiresAt: number; // Unix timestamp of when the timer hits zero
+    answeredBy: Set<string>; // players who have answered the current question
 }>();
+
+// Which player each socket joined as, so nobody can answer under someone else's name
+const playerIdentity = new WeakMap<WebSocket, { pin: string; playerName: string }>();
+
+type Question = NonNullable<Awaited<ReturnType<typeof RoomManager.getQuestion>>>;
+
+// What clients are allowed to see. Never send isCorrect: it gives the answer away.
+const questionPayload = (question: Question, questionNumber: number, timeLimit: number) =>
+    JSON.stringify({
+        event: "question_active",
+        questionNumber,
+        questionText: question.questionText,
+        timeLimit,
+        options: question.options.map((option, id) => ({ id, text: option.text })),
+    });
+
+const broadcastToPlayers = (pin: string, payload: string) => {
+    playerConnections.get(pin)?.forEach((player) => {
+        if (player.readyState === WebSocket.OPEN) player.send(payload);
+    });
+};
 
 const startQuestionTimer = (pin: string, timeLimit: number, questionNumber: number) => {
     roomState.set(pin, {
         isAcceptingAnswers: true,
         currentQuestionNumber: questionNumber,
-        expiresAt: Date.now() + (timeLimit * 1000)
+        startedAt: Date.now(),
+        expiresAt: Date.now() + (timeLimit * 1000),
+        answeredBy: new Set(),
     });
 
     if (roomTimers.has(pin)) clearTimeout(roomTimers.get(pin)!);
@@ -88,6 +112,7 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
 
                     const room = playerConnections.get(message.pin);
                     if (room) room.add(ws);
+                    playerIdentity.set(ws, { pin: message.pin, playerName: message.playerName });
                     ws.send(JSON.stringify({
                         event: "joined_successfully",
                         pin: message.pin,
@@ -135,24 +160,9 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
 
                 const timeLimit = firstQuestion.timeLimit || 30;
 
-                const questionPayload = JSON.stringify({
-                    event: "question_active",
-                    questionNumber: 1,
-                    questionText: firstQuestion.text,
-                    timeLimit: firstQuestion.timeLimit || 30,
-                    options: firstQuestion.options
-                });
-
-                ws.send(questionPayload);
-
-                const playersInRoom = playerConnections.get(pin!);
-                if (playersInRoom) {
-                    playersInRoom.forEach((playerSocket) => {
-                        if (playerSocket.readyState === WebSocket.OPEN) {
-                            playerSocket.send(JSON.stringify(questionPayload));
-                        }
-                    });
-                }
+                const payload = questionPayload(firstQuestion, 1, timeLimit);
+                ws.send(payload);
+                broadcastToPlayers(pin, payload);
 
                 startQuestionTimer(pin!, timeLimit, 1);
 
@@ -161,27 +171,44 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
             }
 
             case "SUBMIT_ANSWER": {
-                const { pin, playerName, answerId, timeTaken, questionNumber } = message;
+                const { pin, playerName, answerId, questionNumber } = message;
 
-                if (!pin || !playerName || answerId === undefined) {
+                if (!pin || !playerName || answerId === undefined || questionNumber === undefined) {
                     ws.send(JSON.stringify({ event: "error", message: "Missing answer data" }));
                     break;
                 }
 
-                const currentQ = await RoomManager.getQuestion(pin!, questionNumber! - 1);
-                const isCorrect = currentQ && answerId === currentQ.correctOptionId;
-                let points = 0;
-
-                const state = roomState.get(pin);
-                if (!state || !state.isAcceptingAnswers) {
-                    ws.send(JSON.stringify({ event: "error", message: "Time is up! No points awarded." }));
+                const identity = playerIdentity.get(ws);
+                if (identity?.pin !== pin || identity.playerName !== playerName) {
+                    ws.send(JSON.stringify({ event: "error", message: "Join the room before answering" }));
                     break;
                 }
 
+                const answeredAt = Date.now();
+                const state = roomState.get(pin);
+                if (!state || !state.isAcceptingAnswers || answeredAt >= state.expiresAt) {
+                    ws.send(JSON.stringify({ event: "error", message: "Time is up! No points awarded." }));
+                    break;
+                }
+                if (questionNumber !== state.currentQuestionNumber) {
+                    ws.send(JSON.stringify({ event: "error", message: "That question isn't active" }));
+                    break;
+                }
+                if (state.answeredBy.has(playerName)) {
+                    ws.send(JSON.stringify({ event: "error", message: "You already answered this question" }));
+                    break;
+                }
+                // Recorded before the first await, so two quick messages can't both count
+                state.answeredBy.add(playerName);
+
+                const currentQ = await RoomManager.getQuestion(pin, questionNumber - 1);
+                const isCorrect = currentQ?.options[answerId]?.isCorrect === true;
+                let points = 0;
+
                 if (isCorrect) {
-                    // Standard Kahoot-style formula: Base 500 + up to 500 more for speed (assuming 30s max)
-                    const speedBonus = Math.max(0, 500 * (1 - (timeTaken! / 30)));
-                    points = Math.round(500 + speedBonus);
+                    // Base 500 + up to 500 more for speed, timed by the server
+                    const elapsed = (answeredAt - state.startedAt) / (state.expiresAt - state.startedAt);
+                    points = Math.round(500 + 500 * (1 - elapsed));
                 }
 
                 await RoomManager.submitScore(pin!, playerName, points);
@@ -259,26 +286,11 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
 
                 const timeLimit = nextQ.timeLimit || 30;
 
-                const questionPayload = JSON.stringify({
-                    event: "question_active",
-                    questionNumber: nextQ.questionNumber,
-                    questionText: nextQ.questionText,
-                    timeLimit: nextQ.timeLimit || 30,
-                    options: nextQ.options
-                });
+                const payload = questionPayload(nextQ, message.questionNumber, timeLimit);
+                ws.send(payload);
+                broadcastToPlayers(pin, payload);
 
-                ws.send(questionPayload);
-
-                const playersInRoom = playerConnections.get(pin!);
-                if (playersInRoom) {
-                    playersInRoom.forEach((playerSocket) => {
-                        if (playerSocket.readyState === WebSocket.OPEN) {
-                            playerSocket.send(questionPayload);
-                        }
-                    });
-                }
-
-                startQuestionTimer(pin!, timeLimit, nextQ.questionNumber! + 1);
+                startQuestionTimer(pin, timeLimit, message.questionNumber);
                 break;
             }
 
@@ -301,6 +313,7 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
                     playerConnections.set(pin, room);
                 }
                 room.add(ws);
+                playerIdentity.set(ws, { pin, playerName });
 
                 const state = roomState.get(pin);
 
@@ -314,13 +327,7 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
                 if (currentQ && state.isAcceptingAnswers) {
                     const timeLeft = Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000));
 
-                    ws.send(JSON.stringify({
-                        event: "question_active",
-                        questionNumber: state.currentQuestionNumber,
-                        questionText: currentQ.text,
-                        timeLimit: timeLeft,
-                        options: currentQ.options
-                    }));
+                    ws.send(questionPayload(currentQ, state.currentQuestionNumber, timeLeft));
                 } else {
                     const leaderboard = await RoomManager.getLeaderboard(pin);
                     ws.send(JSON.stringify({ event: "leaderboard_updated", leaderboard }));
@@ -339,6 +346,10 @@ export const gameHandler = async (ws: WebSocket, rawMessage: string) => {
                     ws.send(JSON.stringify({ event: "error", message: "Only the host can end the game" }));
                     break;
                 }
+
+                clearTimeout(roomTimers.get(pin));
+                roomTimers.delete(pin);
+                roomState.delete(pin);
 
                 const finalLeaderboard = await RoomManager.getLeaderboard(pin!);
                 const quizId = await RoomManager.getQuizId(pin!);

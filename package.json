@@ -1,6 +1,9 @@
 {
   "name": "zelos",
   "private": true,
+  "scripts": {
+    "test": "bun test"
+  },
   "workspaces": [
     "apps/*",
     "packages/*"
